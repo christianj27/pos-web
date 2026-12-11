@@ -1,29 +1,9 @@
 import { apiClient } from '../hooks/useApi';
-import { USE_MOCK, mockDb, uid, delay } from '../mocks/db';
+import { USE_MOCK, mockDb, uid, delay, findOrCreateLevel, applyMovementToMockLevels } from '../mocks/db';
+import { ApiError } from '../utils/apiError';
 import type { StockLevel, StockMovement } from '../types';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
-
-function findOrCreateLevel(productId: string, locationId: string): StockLevel {
-  const prod = mockDb.products.find((p) => p.id === productId);
-  const loc  = mockDb.locations.find((l) => l.id === locationId);
-  let level  = mockDb.stockLevels.find(
-    (s) => s.productId === productId && s.locationId === locationId,
-  );
-  if (!level) {
-    const isRefillable = prod?.category === 'refillable';
-    level = {
-      productId, productName: prod?.name ?? '',
-      productUnit: prod?.unit ?? '', productCategory: prod?.category ?? 'simple',
-      locationId, locationName: loc?.name ?? '',
-      quantityFilled: isRefillable ? 0 : null,
-      quantityEmpty:  isRefillable ? 0 : null,
-      quantityTotal:  isRefillable ? null : 0,
-    };
-    mockDb.stockLevels.push(level);
-  }
-  return level;
-}
 
 function toWIBDate(isoString: string): string {
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date(isoString));
@@ -244,9 +224,52 @@ export const stockService = {
     );
   },
 
-  /** Cancel/reverse a stock movement batch. Owner only. */
+  /**
+   * Cancel/reverse a stock movement batch (FR-STK-017). Owner only. Linked container loans are reversed
+   * with the batch, which is how a return without a sale is cancelled (FR-CON-008).
+   */
   reverseMovement: (id: string): Promise<StockMovement[]> => {
-    return apiClient.post<StockMovement[]>(`/api/stock/movements/${id}/reverse`).then((r) => r.data);
+    if (!USE_MOCK) return apiClient.post<StockMovement[]>(`/api/stock/movements/${id}/reverse`).then((r) => r.data);
+
+    const fail = (message: string) => Promise.reject(new ApiError(message, 400));
+    const movement = mockDb.stockMovements.find((m) => m.id === id);
+    if (!movement) return fail('Pergerakan stok tidak ditemukan.');
+    if (movement.movementType === 'dispatch') return fail('Pergerakan dispatch tidak dapat dibatalkan di sini. Batalkan transaksinya.');
+    if (movement.transactionId) return fail('Pergerakan ini bagian dari transaksi. Batalkan transaksinya.');
+    if (movement.isReversed || movement.isReversal) return fail('Pergerakan ini sudah pernah dibatalkan.');
+
+    const batch = movement.batchId
+      ? mockDb.stockMovements.filter((m) => m.batchId === movement.batchId && !m.isReversed && !m.isReversal)
+      : [movement];
+    const reversalBatchId = uid();
+    const createdAt = new Date().toISOString();
+    const created = batch.map((m) => {
+      m.isReversed = true;
+      applyMovementToMockLevels(m, -1);
+      const reversal: StockMovement = {
+        ...m,
+        id: uid(),
+        fromLocationId: m.toLocationId, fromLocationName: m.toLocationName,
+        toLocationId: m.fromLocationId, toLocationName: m.fromLocationName,
+        purchaseCost: undefined,
+        note: `Koreksi: ${m.productName} (${m.quantity})`,
+        batchId: reversalBatchId,
+        isReversed: false,
+        isReversal: true,
+        // Like the API, a correction row is linked to neither the loan nor its customer.
+        containerLoanId: null,
+        customerId: undefined,
+        customerName: undefined,
+        createdByName: 'Demo User',
+        createdAt,
+      };
+      mockDb.stockMovements.push(reversal);
+      return reversal;
+    });
+
+    const loanIds = new Set(batch.map((m) => m.containerLoanId).filter((loanId): loanId is string => !!loanId));
+    mockDb.containerLoans.forEach((loan) => { if (loanIds.has(loan.id)) loan.isReversed = true; });
+    return delay(created);
   },
 
   /** Create a stock adjustment to reconcile physical vs system stock. Owner only. */

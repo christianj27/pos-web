@@ -4,7 +4,11 @@ import { resolveStockPeriodRange, todayWIB } from '../utils/stockPeriod';
 import { ApiError } from '../utils/apiError';
 import type {
   BulkAdjustPricingResult,
+  ContainerHistoryEvent,
+  ContainerHistoryProduct,
   Customer,
+  CustomerContainerBalance,
+  CustomerContainerHistoryResponse,
   CustomerPricingItem,
   ProductCustomerPricing,
   ProductCustomerPricingItem,
@@ -25,6 +29,80 @@ export interface CustomerStockSummaryQuery {
 
 function toWIBDate(isoString: string): string {
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date(isoString));
+}
+
+/** Query string shared by the period-based customer endpoints (stock-summary, container-history). */
+function periodParams(query: CustomerStockSummaryQuery): string {
+  const params = new URLSearchParams({ period: query.period });
+  if (query.period === 'custom') {
+    params.set('start_date', query.startDate ?? '');
+    params.set('end_date', query.endDate ?? '');
+  } else {
+    params.set('date', query.date ?? todayWIB());
+  }
+  return params.toString();
+}
+
+/**
+ * Mock equivalent of `GET /api/customers/{id}/container-history` (FR-CON-010). Only effective loans count
+ * (not reversed, not from a cancelled transaction); on a timestamp tie a loan comes before a return.
+ */
+function computeContainerHistory(
+  customerId: string,
+  startDate: string,
+  endDate: string,
+): { products: ContainerHistoryProduct[]; events: ContainerHistoryEvent[] } {
+  const effective = mockDb.containerLoans
+    .filter((l) => {
+      if (l.customerId !== customerId || l.isReversed) return false;
+      const tx = l.transactionId ? mockDb.transactions.find((t) => t.id === l.transactionId) : undefined;
+      return tx?.status !== 'cancelled' && toWIBDate(l.createdAt) <= endDate;
+    })
+    .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || b.quantity - a.quantity);
+
+  const balances = new Map<string, number>();
+  const opening = new Map<string, number>();
+  const events: ContainerHistoryEvent[] = [];
+  for (const loan of effective) {
+    const balance = (balances.get(loan.productId) ?? 0) + loan.quantity;
+    balances.set(loan.productId, balance);
+    if (toWIBDate(loan.createdAt) < startDate) {
+      opening.set(loan.productId, balance);
+      continue;
+    }
+    const movement = mockDb.stockMovements.find((m) => m.containerLoanId === loan.id && !m.isReversal);
+    const tx = loan.transactionId ? mockDb.transactions.find((t) => t.id === loan.transactionId) : undefined;
+    events.push({
+      id: loan.id,
+      createdAt: loan.createdAt,
+      productId: loan.productId,
+      productName: loan.productName,
+      productUnit: mockDb.products.find((p) => p.id === loan.productId)?.unit ?? '',
+      quantity: loan.quantity,
+      source: loan.transactionId ? 'transaction' : movement?.movementType === 'receive' ? 'return' : 'manual',
+      transactionId: loan.transactionId ?? null,
+      locationName: tx?.locationName ?? movement?.toLocationName ?? movement?.fromLocationName ?? null,
+      staffName: loan.createdByName,
+      note: loan.notes ?? null,
+      balanceAfter: balance,
+    });
+  }
+
+  const products = [...new Set(effective.map((l) => l.productId))]
+    .map((productId) => {
+      const product = mockDb.products.find((p) => p.id === productId);
+      return {
+        productId,
+        productName: product?.name ?? effective.find((l) => l.productId === productId)?.productName ?? '',
+        productUnit: product?.unit ?? '',
+        openingBalance: opening.get(productId) ?? 0,
+        closingBalance: balances.get(productId) ?? 0,
+      };
+    })
+    .filter((p) => p.openingBalance !== 0 || p.closingBalance !== 0 || events.some((e) => e.productId === p.productId))
+    .sort((a, b) => a.productName.localeCompare(b.productName));
+
+  return { products, events: events.reverse() };
 }
 
 /**
@@ -220,9 +298,45 @@ export const customerService = {
     return delay({ outstandingDebt: c?.outstandingDebt ?? 0 });
   },
 
-  getContainerLoans: (id: string) => {
-    if (!USE_MOCK) return apiClient.get(`/api/customers/${id}/container-loans`).then((r) => r.data);
-    return delay(mockDb.containerLoans.filter((l) => l.customerId === id));
+  /**
+   * FR-CON-009 — the customer's net container balance per product (reversed loans excluded), shown next to
+   * the empty-container rows of the transaction overlay. Available to all roles.
+   */
+  getContainerLoans: (id: string): Promise<CustomerContainerBalance> => {
+    if (!USE_MOCK) return apiClient.get<CustomerContainerBalance>(`/api/customers/${id}/container-loans`).then((r) => r.data);
+    const net = new Map<string, number>();
+    mockDb.containerLoans
+      .filter((l) => l.customerId === id && !l.isReversed)
+      .forEach((l) => net.set(l.productId, (net.get(l.productId) ?? 0) + l.quantity));
+    const items = [...net.entries()]
+      .filter(([, netQuantity]) => netQuantity !== 0)
+      .map(([productId, netQuantity]) => {
+        const product = mockDb.products.find((p) => p.id === productId);
+        return { productId, productName: product?.name ?? '', unit: product?.unit ?? '', netQuantity };
+      })
+      .sort((a, b) => a.productName.localeCompare(b.productName));
+    return delay({ customerId: id, customerName: mockDb.customers.find((c) => c.id === id)?.name ?? '', items });
+  },
+
+  /**
+   * FR-CON-010 — "Riwayat Kontainer": the customer's container ledger for the same period selector as
+   * `getStockSummary`, mirroring `GET /api/customers/{id}/container-history`. Available to all roles.
+   */
+  getContainerHistory: (id: string, query: CustomerStockSummaryQuery): Promise<CustomerContainerHistoryResponse> => {
+    if (!USE_MOCK) {
+      return apiClient
+        .get<CustomerContainerHistoryResponse>(`/api/customers/${id}/container-history?${periodParams(query)}`)
+        .then((r) => r.data);
+    }
+    const range = resolveStockPeriodRange(query.period, query.date ?? todayWIB(), query.startDate, query.endDate);
+    return delay({
+      customerId: id,
+      customerName: mockDb.customers.find((c) => c.id === id)?.name ?? '',
+      period: range.period,
+      startDate: range.startDate,
+      endDate: range.endDate,
+      ...computeContainerHistory(id, range.startDate, range.endDate),
+    });
   },
 
   /**
@@ -231,15 +345,8 @@ export const customerService = {
    */
   getStockSummary: (id: string, query: CustomerStockSummaryQuery): Promise<CustomerStockSummaryResponse> => {
     if (!USE_MOCK) {
-      const params = new URLSearchParams({ period: query.period });
-      if (query.period === 'custom') {
-        params.set('start_date', query.startDate ?? '');
-        params.set('end_date', query.endDate ?? '');
-      } else {
-        params.set('date', query.date ?? todayWIB());
-      }
       return apiClient
-        .get<CustomerStockSummaryResponse>(`/api/customers/${id}/stock-summary?${params.toString()}`)
+        .get<CustomerStockSummaryResponse>(`/api/customers/${id}/stock-summary?${periodParams(query)}`)
         .then((r) => r.data);
     }
 

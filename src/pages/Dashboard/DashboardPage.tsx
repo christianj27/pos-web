@@ -1207,6 +1207,21 @@ export function DashboardPage() {
               </div>
             )}
           </div>
+          {/* FR-TXN-008 — empty containers received in this transaction */}
+          {(detailTx.containerReturns?.length ?? 0) > 0 && (
+            <div className={[styles.detailItems, styles.detailContainers].join(' ')}>
+              <div className={styles.detailItemHeader}>
+                <span>Kontainer Kosong Diterima</span>
+                <span>Qty</span>
+              </div>
+              {detailTx.containerReturns!.map((ret) => (
+                <div key={ret.productId} className={styles.detailItemRow}>
+                  <span className={styles.detailItemName}>{ret.productName}</span>
+                  <span className={styles.detailItemAmt}>{ret.quantity}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </Modal>
       )}
 

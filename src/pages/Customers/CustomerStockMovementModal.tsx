@@ -2,8 +2,22 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { customerService } from '../../services/customerService';
 import { Modal, Button, Spinner } from '../../components/common';
 import { STOCK_PERIOD_OPTIONS, formatStockPeriodCaption, resolveStockPeriodRange, todayWIB } from '../../utils/stockPeriod';
-import type { Customer, CustomerStockProductItem, CustomerStockSummaryResponse, StockPeriod } from '../../types';
+import { formatDate } from '../../utils/formatCurrency';
+import type {
+  ContainerHistorySource,
+  Customer,
+  CustomerContainerHistoryResponse,
+  CustomerStockProductItem,
+  CustomerStockSummaryResponse,
+  StockPeriod,
+} from '../../types';
 import styles from './CustomerStockMovementModal.module.scss';
+
+const HISTORY_SOURCE_LABELS: Record<ContainerHistorySource, string> = {
+  transaction: 'Transaksi',
+  return: 'Pengembalian',
+  manual: 'Manual',
+};
 
 /**
  * FR-CST-011 — per-customer "Pergerakan Stok" modal, mirroring the Dashboard section (FR-DSH-012)
@@ -21,6 +35,9 @@ export function CustomerStockMovementModal({ customer, onClose }: { customer: Cu
   const [summary, setSummary] = useState<CustomerStockSummaryResponse | null>(null);
   const [error, setError] = useState(false);
   const [expandedProductId, setExpandedProductId] = useState<string | null>(null);
+  // FR-CON-010 — "Riwayat Kontainer" for the same period
+  const [history, setHistory] = useState<CustomerContainerHistoryResponse | null>(null);
+  const [historyError, setHistoryError] = useState(false);
 
   const range = resolveStockPeriodRange(period, anchorDate, customStart, customEnd);
 
@@ -45,6 +62,26 @@ export function CustomerStockMovementModal({ customer, onClose }: { customer: Cu
     void Promise.resolve().then(fetchSummary);
   }, [fetchSummary]);
 
+  const fetchHistory = useCallback(async () => {
+    if (!range.valid) return;
+    setHistoryError(false);
+    try {
+      const data = await customerService.getContainerHistory(customer.id, {
+        period,
+        date: anchorDate,
+        startDate: customStart,
+        endDate: customEnd,
+      });
+      setHistory(data);
+    } catch {
+      setHistoryError(true);
+    }
+  }, [range.valid, period, anchorDate, customStart, customEnd, customer.id]);
+
+  useEffect(() => {
+    void Promise.resolve().then(fetchHistory);
+  }, [fetchHistory]);
+
   function handlePeriodChange(next: StockPeriod) {
     setPeriod(next);
     // The expanded breakdown belongs to the previous period.
@@ -66,6 +103,14 @@ export function CustomerStockMovementModal({ customer, onClose }: { customer: Cu
     summary.startDate === range.startDate &&
     summary.endDate === range.endDate
       ? summary
+      : null;
+
+  const historyForRange =
+    history &&
+    history.period === range.period &&
+    history.startDate === range.startDate &&
+    history.endDate === range.endDate
+      ? history
       : null;
 
   const emptyText = period === 'day'
@@ -158,7 +203,84 @@ export function CustomerStockMovementModal({ customer, onClose }: { customer: Cu
         : <p className={styles.error}>{range.error}</p>}
 
       {body}
+
+      {range.valid && <ContainerHistorySection history={historyForRange} error={historyError} />}
     </Modal>
+  );
+}
+
+/** FR-CON-010 — opening/closing balance per product, then every loan/return of the period, newest first. */
+function ContainerHistorySection({ history, error }: {
+  history: CustomerContainerHistoryResponse | null;
+  error: boolean;
+}) {
+  let content: ReactNode;
+  if (!history) {
+    content = error
+      ? <p className={styles.emptyText}>Gagal memuat riwayat kontainer.</p>
+      : <div className={styles.loading}><Spinner size="sm" /></div>;
+  } else if (history.products.length === 0 && history.events.length === 0) {
+    content = <p className={styles.emptyText}>Belum ada riwayat kontainer pada periode ini.</p>;
+  } else {
+    content = (
+      <>
+        <p className={styles.historyLegend}>
+          Saldo positif = pelanggan memegang kontainer kami; negatif = kontainer pelanggan ada di kami.
+        </p>
+        <div className={styles.list}>
+          {history.products.map((p) => (
+            <div key={p.productId} className={styles.balanceRow}>
+              <div className={styles.productInfo}>
+                <span className={styles.productName}>{p.productName}</span>
+                <span className={styles.productUnit}>{p.productUnit}</span>
+              </div>
+              <span className={styles.balanceValues}>
+                Awal <BalanceValue value={p.openingBalance} /> → Akhir <BalanceValue value={p.closingBalance} />
+              </span>
+            </div>
+          ))}
+        </div>
+        {history.events.length === 0 ? (
+          <p className={styles.emptyText}>Belum ada riwayat kontainer pada periode ini.</p>
+        ) : (
+          <ul className={[styles.list, styles.eventList].join(' ')}>
+            {history.events.map((e) => (
+              <li key={e.id} className={styles.eventRow}>
+                <div className={styles.eventInfo}>
+                  <span className={styles.productName}>{e.productName}</span>
+                  <span className={styles.eventMeta}>
+                    {[formatDate(e.createdAt), e.staffName, e.locationName].filter(Boolean).join(' · ')}
+                  </span>
+                  {e.note && <span className={styles.eventNote}>{e.note}</span>}
+                </div>
+                <div className={styles.eventRight}>
+                  <span className={[styles.chip, e.quantity > 0 ? styles.chipLent : styles.chipReturned].join(' ')}>
+                    {e.quantity > 0 ? `+${e.quantity} dipinjamkan` : `−${-e.quantity} dikembalikan`}
+                  </span>
+                  <span className={styles.sourceTag}>{HISTORY_SOURCE_LABELS[e.source]}</span>
+                  <span className={styles.balanceAfter}>Saldo <BalanceValue value={e.balanceAfter} /></span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <section className={styles.historySection} aria-label="Riwayat Kontainer">
+      <h3 className={styles.historyTitle}>Riwayat Kontainer</h3>
+      {content}
+    </section>
+  );
+}
+
+function BalanceValue({ value }: { value: number }) {
+  return (
+    <strong className={value > 0 ? styles.balancePositive : value < 0 ? styles.balanceNegative : undefined}>
+      {value}
+    </strong>
   );
 }
 

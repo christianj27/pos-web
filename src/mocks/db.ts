@@ -148,6 +148,8 @@ export const mockDb = {
     { id: 'mov-26', movementType: 'receive',  productId: 'prod-1', productName: 'Galon Aqua',          toLocationId: 'loc-2', toLocationName: 'Truk Andi',      quantity: 12, containerStatus: 'empty',  note: 'Galon kosong dari Toko Bu Ani',           createdByName: 'Andi Kurir',   createdAt: '2026-09-22T02:30:00.000Z', customerId: 'cust-1' },
     { id: 'mov-27', movementType: 'dispatch', productId: 'prod-1', productName: 'Galon Aqua',          fromLocationId: 'loc-1', fromLocationName: 'Gudang Utama', quantity: 6,  containerStatus: 'filled', note: 'Penjualan galon (counter)',              createdByName: 'Sari Kasir',   createdAt: '2026-09-22T03:00:00.000Z', customerId: 'cust-1' },
     { id: 'mov-28', movementType: 'receive',  productId: 'prod-1', productName: 'Galon Aqua',          toLocationId: 'loc-3', toLocationName: 'Truk Rudi',      quantity: 9,  containerStatus: 'empty',  note: 'Galon kosong dari Warung Pak Joko',       createdByName: 'Rudi Kurir',   createdAt: '2026-03-12T04:00:00.000Z', customerId: 'cust-2' },
+    // ── FR-CON-008 seed: a return without a sale (loan-7) — receive/empty linked to its loan, no transaction ──
+    { id: 'mov-29', movementType: 'receive',  productId: 'prod-4', productName: 'Gas LPG 3 kg',        toLocationId: 'loc-2', toLocationName: 'Truk Andi',      quantity: 2,  containerStatus: 'empty',  note: 'Tabung kosong titipan',                   createdByName: 'Andi Kurir',   createdAt: '2026-09-22T04:00:00.000Z', customerId: 'cust-2', customerName: 'Warung Pak Joko', containerLoanId: 'loan-7', batchId: 'batch-ret-1' },
   ] as StockMovement[],
 
   transactions: [
@@ -291,6 +293,8 @@ export const mockDb = {
     // tx-7: Andi antar 20 Galon Aqua ke Pak Joko, terima 10 galon kosong
     { id: 'loan-5', customerId: 'cust-2', customerName: 'Warung Pak Joko', productId: 'prod-1', productName: 'Galon Aqua', quantity: +20, transactionId: 'tx-7', notes: 'Antar 20 galon terisi',               createdByName: 'Andi Kurir', createdAt: '2025-04-20T11:00:00.000Z' },
     { id: 'loan-6', customerId: 'cust-2', customerName: 'Warung Pak Joko', productId: 'prod-1', productName: 'Galon Aqua', quantity: -10, transactionId: 'tx-7', notes: 'Terima 10 galon kosong dari Pak Joko', createdByName: 'Andi Kurir', createdAt: '2025-04-20T11:05:00.000Z' },
+    // FR-CON-008: Pak Joko hands 2 empty LPG 3 kg tubes to Andi without buying anything (see mov-29)
+    { id: 'loan-7', customerId: 'cust-2', customerName: 'Warung Pak Joko', productId: 'prod-4', productName: 'Gas LPG 3 kg', quantity: -2, notes: 'Tabung kosong titipan', createdByName: 'Andi Kurir', createdAt: '2026-09-22T04:00:00.000Z' },
   ] as ContainerLoan[],
 
   dashboardStats: {
@@ -345,6 +349,48 @@ export const mockDb = {
     { id: 'exp-4', category: 'electricity', description: 'Token listrik gudang', amount:  50000, expenseDate: '2026-05-09', createdByName: 'Budi Santoso', createdAt: '2026-05-09T01:30:00.000Z' },
   ] as Expense[],
 };
+
+/** Returns the mock stock level row for a product at a location, creating an empty one when missing. */
+export function findOrCreateLevel(productId: string, locationId: string): StockLevel {
+  const prod = mockDb.products.find((p) => p.id === productId);
+  const loc  = mockDb.locations.find((l) => l.id === locationId);
+  let level  = mockDb.stockLevels.find(
+    (s) => s.productId === productId && s.locationId === locationId,
+  );
+  if (!level) {
+    const isRefillable = prod?.category === 'refillable';
+    level = {
+      productId, productName: prod?.name ?? '',
+      productUnit: prod?.unit ?? '', productCategory: prod?.category ?? 'simple',
+      locationId, locationName: loc?.name ?? '',
+      quantityFilled: isRefillable ? 0 : null,
+      quantityEmpty:  isRefillable ? 0 : null,
+      quantityTotal:  isRefillable ? null : 0,
+    };
+    mockDb.stockLevels.push(level);
+  }
+  return level;
+}
+
+/**
+ * Applies (`sign = 1`) or undoes (`sign = -1`) a movement's effect on the mock stock levels:
+ * the destination gains the quantity and the source loses it, in the movement's container status.
+ */
+export function applyMovementToMockLevels(
+  m: Pick<StockMovement, 'productId' | 'fromLocationId' | 'toLocationId' | 'containerStatus' | 'quantity'>,
+  sign: 1 | -1,
+): void {
+  const field = m.containerStatus === 'filled' ? 'quantityFilled'
+    : m.containerStatus === 'empty' ? 'quantityEmpty'
+    : 'quantityTotal';
+  const bump = (locationId: string | undefined, delta: number) => {
+    if (!locationId) return;
+    const level = findOrCreateLevel(m.productId, locationId);
+    level[field] = (level[field] ?? 0) + delta;
+  };
+  bump(m.toLocationId, sign * m.quantity);
+  bump(m.fromLocationId, -sign * m.quantity);
+}
 
 /** Generate a simple unique ID for new mock records. */
 export function uid(): string {
