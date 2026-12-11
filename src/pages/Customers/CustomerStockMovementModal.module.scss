@@ -258,3 +258,120 @@
   font-size: 13px;
   color: var(--color-whisper-gray);
 }
+
+// ─── Riwayat Kontainer — FR-CON-010 ───────────────────────────────────────────
+// Amber = the customer holds our containers, blue = theirs are with us (same colours as the Dashboard
+// "Kontainer Pelanggan" section); a return reuses the green "Dikembalikan" chip.
+
+.historySection {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-light-violet-stroke);
+}
+
+.historyTitle {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--color-deep-space-violet);
+}
+
+.historyLegend {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-whisper-gray);
+}
+
+.balanceRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--color-light-violet-stroke);
+
+  &:last-child {
+    border-bottom: none;
+  }
+}
+
+.balanceValues {
+  flex-shrink: 0;
+  font-size: 13px;
+  color: var(--color-slate-text);
+  white-space: nowrap;
+}
+
+.balancePositive {
+  color: #b45309;
+}
+
+.balanceNegative {
+  color: #1d4ed8;
+}
+
+.eventList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.eventRow {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--color-light-violet-stroke);
+
+  &:last-child {
+    border-bottom: none;
+  }
+}
+
+.eventInfo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.eventMeta {
+  font-size: 12px;
+  color: var(--color-whisper-gray);
+}
+
+.eventNote {
+  font-size: 12px;
+  font-style: italic;
+  color: var(--color-whisper-gray);
+}
+
+.eventRight {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+  text-align: right;
+}
+
+.chipLent {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+}
+
+.sourceTag {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-digital-violet);
+}
+
+.balanceAfter {
+  font-size: 12px;
+  color: var(--color-slate-text);
+}

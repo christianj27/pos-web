@@ -791,8 +791,9 @@ export function StockPage() {
                     <div className={styles.cardTop}>
                       <div className={styles.cardInfo}>
                         <span className={styles.cardName} style={m.isReversed ? { textDecoration: 'line-through', opacity: 0.5 } : undefined}>{m.productName}</span>
+                        {/* FR-CON-011: the customer fills the empty side — sale → customer, empties ← customer */}
                         <span className={styles.cardRoute}>
-                          {m.fromLocationName ?? '—'} → {m.movementType === 'dispatch' && m.customerName ? m.customerName : (m.toLocationName ?? '—')}
+                          {m.fromLocationName ?? m.customerName ?? '—'} → {m.toLocationName ?? m.customerName ?? '—'}
                         </span>
                         {m.note && (
                           <span className={styles.cardNote}>{m.note}</span>
@@ -815,7 +816,8 @@ export function StockPage() {
                           : '—'}
                       </span>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        {isOwner && !m.isReversed && !m.isReversal && m.movementType !== 'dispatch' && (
+                        {/* Movements written by a transaction are cancelled with the transaction (FR-CON-011) */}
+                        {isOwner && !m.isReversed && !m.isReversal && m.movementType !== 'dispatch' && !m.transactionId && (
                           <button
                             className={styles.cancelMvtBtn}
                             onClick={() => setReverseTarget(m)}

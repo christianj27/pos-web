@@ -40,7 +40,7 @@ export const transactionService = {
   get: (id: string): Promise<Transaction> => {
     if (!USE_MOCK) return apiClient.get<Transaction>(`/api/transactions/${id}`).then((r) => r.data);
     const tx = mockDb.transactions.find((t) => t.id === id)!;
-    return delay({ ...tx });
+    return delay({ ...tx, containerReturns: tx.containerReturns ?? [] });
   },
 
   create: (data: CreateTransactionPayload): Promise<Transaction> => {
@@ -91,36 +91,43 @@ export const transactionService = {
             containerStatus: 'filled',
             note: `Penjualan ${tx.id} — ${customer.name}`,
             createdByName: 'Demo User', createdAt: new Date().toISOString(),
+            transactionId: tx.id, customerId: customer.id, customerName: customer.name,
           });
         }
       });
-      // Record container returns (negative ContainerLoans) + receive StockMovements
-      if (data.containerReturns) {
-        data.containerReturns.forEach((ret) => {
-          if (ret.quantity > 0) {
-            const retProd = mockDb.products.find((p) => p.id === ret.productId);
-            mockDb.containerLoans.push({
-              id: uid(), customerId: customer.id, customerName: customer.name ?? '',
-              productId: ret.productId, productName: retProd?.name ?? '',
-              quantity: -ret.quantity, transactionId: tx.id,
-              createdByName: 'Demo User', createdAt: new Date().toISOString(),
-            });
-            // Receive movement: empty containers arriving at source location
-            mockDb.stockMovements.push({
-              id: uid(),
-              movementType: 'receive',
-              productId: ret.productId, productName: retProd?.name ?? '',
-              toLocationId: tx.locationId ?? '',
-              toLocationName: tx.locationName ?? '',
-              quantity: ret.quantity,
-              containerStatus: 'empty',
-              note: `Kontainer kosong diterima dari ${customer.name} (${tx.id})`,
-              createdByName: 'Demo User', createdAt: new Date().toISOString(),
-            });
-          }
+    }
+    // Empty containers received (FR-CON-002) — any refillable product. The empty stock is always recorded;
+    // the customer's (negative) loan only when there is a customer to track it against (FR-TXN-012).
+    const returns = (data.containerReturns ?? []).filter((ret) => ret.quantity > 0);
+    returns.forEach((ret) => {
+      const retProd = mockDb.products.find((p) => p.id === ret.productId);
+      if (customer) {
+        mockDb.containerLoans.push({
+          id: uid(), customerId: customer.id, customerName: customer.name ?? '',
+          productId: ret.productId, productName: retProd?.name ?? '',
+          quantity: -ret.quantity, transactionId: tx.id,
+          createdByName: 'Demo User', createdAt: new Date().toISOString(),
         });
       }
-    }
+      mockDb.stockMovements.push({
+        id: uid(),
+        movementType: 'receive',
+        productId: ret.productId, productName: retProd?.name ?? '',
+        toLocationId: tx.locationId ?? '',
+        toLocationName: tx.locationName ?? '',
+        quantity: ret.quantity,
+        containerStatus: 'empty',
+        note: customer ? `Kontainer kosong diterima dari ${customer.name} (${tx.id})` : `Kontainer kosong diterima (${tx.id})`,
+        createdByName: 'Demo User', createdAt: new Date().toISOString(),
+        transactionId: tx.id, customerId: customer?.id, customerName: customer?.name,
+      });
+    });
+    // Mock-only: the detail endpoint derives these from the return movements (FR-TXN-008).
+    tx.containerReturns = returns.map((ret) => ({
+      productId: ret.productId,
+      productName: mockDb.products.find((p) => p.id === ret.productId)?.name ?? '',
+      quantity: ret.quantity,
+    }));
     // Record old debt payment if provided
     if (customer && data.debtPaymentAmount && data.debtPaymentAmount > 0) {
       mockDb.debtPayments.push({
@@ -174,6 +181,25 @@ export const transactionService = {
     const tx = mockDb.transactions.find((t) => t.id === id);
     if (tx && status === 'cancelled') {
       tx.status = 'cancelled';
+      // Send the empty containers received back out, from the movements themselves so anonymous returns
+      // (no loan) are covered too; one already reversed is skipped (FR-TXN-009).
+      const txMovements = mockDb.stockMovements.filter((m) => m.transactionId === id && !m.isReversal);
+      txMovements
+        .filter((m) => m.movementType === 'receive' && m.containerStatus === 'empty' && !m.isReversed)
+        .forEach((m) => {
+          mockDb.stockMovements.push({
+            ...m,
+            id: uid(),
+            movementType: 'dispatch',
+            fromLocationId: m.toLocationId, fromLocationName: m.toLocationName,
+            toLocationId: undefined, toLocationName: undefined,
+            note: `Pembatalan transaksi #${tx.id}`,
+            isReversal: true,
+            createdByName: 'System',
+            createdAt: new Date().toISOString(),
+          });
+        });
+      txMovements.forEach((m) => { m.isReversed = true; });
       // Auto-reverse stock: add compensating StockMovements (receive back to source)
       tx.items.forEach((item) => {
         mockDb.stockMovements.push({
@@ -187,6 +213,8 @@ export const transactionService = {
           note: `Pembatalan transaksi #${tx.id}`,
           createdByName: 'System',
           createdAt: new Date().toISOString(),
+          transactionId: tx.id,
+          isReversal: true,
         });
       });
       // Reverse ContainerLoans created for this transaction

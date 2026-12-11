@@ -8,19 +8,35 @@ import { locationService } from '../../services/locationService';
 import { userService } from '../../services/userService';
 import { assignmentService } from '../../services/assignmentService';
 import { stockService } from '../../services/stockService';
+import { containerLoanService } from '../../services/containerLoanService';
 import { useToast } from '../../context/ToastContext';
 import { Button, Badge, Modal, Input, Select, EmptyState, Spinner, ConfirmDialog } from '../../components/common';
 import { TRANSACTION_TYPE_LABELS, TRANSACTION_STATUS_LABELS, ASSIGNMENT_STATUS_LABELS } from '../../utils/constants';
 import { formatCurrency, formatDate } from '../../utils/formatCurrency';
 import { useAuth } from '../../hooks/useAuth';
 import { getErrorMessage } from '../../utils/apiError';
-import type { Transaction, Product, Customer, Location, User, DeliveryAssignment, StockLevel, CustomerPricingItem } from '../../types';
+import type {
+  Transaction, Product, Customer, Location, User, DeliveryAssignment, StockLevel, CustomerPricingItem,
+  ContainerReturn, ContainerReturnDetail, CustomerContainerBalanceItem,
+} from '../../types';
 import type { SettlementStatusInfo } from '../../types';
 import { EditTransactionModal } from './EditTransactionModal';
 import styles from './TransactionsPage.module.scss';
 
 type PaymentMethod = 'cash' | 'transfer' | 'qris';
 interface CartItem { productId: string; productName: string; quantity: number; unitPrice: number; }
+
+/** One row of the list: a transaction, or a return of empty containers without a sale (FR-CON-008). */
+type ListEntry =
+  | { kind: 'transaction'; id: string; createdAt: string; tx: Transaction }
+  | { kind: 'return'; id: string; createdAt: string; ret: ContainerReturn };
+
+/** FR-CON-009 — a customer's net container balance in words. */
+function describeContainerBalance(net: number, unit: string): string {
+  if (net > 0) return `Pelanggan memegang ${net} ${unit}`;
+  if (net < 0) return `${-net} ${unit} milik pelanggan ada di kami`;
+  return 'Saldo kontainer 0';
+}
 
 function getTodayWIB(): string {
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta' }).format(new Date());
@@ -62,6 +78,8 @@ export function TransactionsPage() {
   const [kurirUsers, setKurirUsers] = useState<User[]>([]);
 
   const [detailTx, setDetailTx] = useState<Transaction | null>(null);
+  // Empty containers received, loaded from GET /api/transactions/{id} once the detail modal opens (FR-TXN-008)
+  const [detailReturns, setDetailReturns] = useState<{ txId: string; items: ContainerReturnDetail[] } | null>(null);
   const [paymentTx, setPaymentTx] = useState<Transaction | null>(null);
   const [paymentAmount, setPaymentAmount] = useState('');
   const [cancelTx, setCancelTx] = useState<Transaction | null>(null);
@@ -71,6 +89,11 @@ export function TransactionsPage() {
   // ── Assignment cancel state ──────────────────────────────────────────────────
   const [cancelAssignment, setCancelAssignment] = useState<DeliveryAssignment | null>(null);
   const [cancellingAssignment, setCancellingAssignment] = useState(false);
+
+  // ── Returns without a sale (FR-CON-008) — merged into the list; owner-only cancel ──
+  const [containerReturnList, setContainerReturnList] = useState<ContainerReturn[]>([]);
+  const [cancelReturn, setCancelReturn] = useState<ContainerReturn | null>(null);
+  const [cancellingReturn, setCancellingReturn] = useState(false);
 
   // ── Fulfillment mode ─────────────────────────────────────────────────────────
   const [fulfillAssignment, setFulfillAssignment] = useState<DeliveryAssignment | null>(null);
@@ -104,7 +127,14 @@ export function TransactionsPage() {
   const [notes, setNotes] = useState('');
   const [skipCustomer, setSkipCustomer] = useState(false);
   const [debtPaymentAmount, setDebtPaymentAmount] = useState('');
-  const [containerReturns, setContainerReturns] = useState<Record<string, string>>({});
+
+  // ── Empty containers received (FR-CON-002 / FR-CON-008 / FR-CON-009) ────────
+  const [step2Tab, setStep2Tab] = useState<'products' | 'containers'>('products');
+  // Manual quantities per product. A refillable product without one follows its cart quantity
+  // (one empty per filled container — the usual exchange) until the user edits that row.
+  const [containerOverrides, setContainerOverrides] = useState<Record<string, number>>({});
+  const [containerSearch, setContainerSearch] = useState('');
+  const [containerBalances, setContainerBalances] = useState<CustomerContainerBalanceItem[]>([]);
 
   // ── Stock levels (for negative-stock warning) ────────────────────────────────
   const [stockLevels, setStockLevels] = useState<StockLevel[]>([]);
@@ -135,8 +165,17 @@ export function TransactionsPage() {
     }
   }
 
+  /** FR-CON-009 — the customer's net container balance per product (empty list when unavailable). */
+  async function fetchContainerBalances(customerId: string): Promise<CustomerContainerBalanceItem[]> {
+    try {
+      return (await customerService.getContainerLoans(customerId)).items;
+    } catch {
+      return [];
+    }
+  }
+
   const load = useCallback(async () => {
-    const [txs, prods, custs, locs, asgns, usrs, lvls, stl] = await Promise.all([
+    const [txs, prods, custs, locs, asgns, usrs, lvls, stl, rets] = await Promise.all([
       transactionService.list(selectedDate).catch((err) => { showToast(getErrorMessage(err, 'Gagal memuat transaksi.'), 'error'); return []; }),
       productService.list().catch((err) => { showToast(getErrorMessage(err, 'Gagal memuat produk.'), 'error'); return []; }),
       customerService.list(role).catch((err) => { showToast(getErrorMessage(err, 'Gagal memuat pelanggan.'), 'error'); return []; }),
@@ -147,8 +186,10 @@ export function TransactionsPage() {
         : Promise.resolve([]),
       stockService.getLevels().catch(() => []),
       settlementService.status(user?.id).catch(() => ({ blocked: false })),
+      containerLoanService.listReturns(selectedDate).catch((err) => { showToast(getErrorMessage(err, 'Gagal memuat pengembalian kontainer.'), 'error'); return []; }),
     ]);
     setTransactions(txs as Transaction[]);
+    setContainerReturnList(rets as ContainerReturn[]);
     setProducts((prods as Product[]).filter((p) => p.isActive));
     setCustomers((custs as Customer[]).filter((c) => c.isActive));
     setLocations((locs as Location[]).filter((l) => l.isActive));
@@ -170,6 +211,20 @@ export function TransactionsPage() {
     });
   }, [transactions, statusFilter, typeFilter, isOwner]);
 
+  // Returns without a sale (FR-CON-008) join the list by status. They have no transaction type, so the
+  // owner's type filter hides them unless it is "Semua Tipe".
+  const listEntries = useMemo<ListEntry[]>(() => {
+    const txEntries: ListEntry[] = filteredTxs.map((tx) => ({ kind: 'transaction', id: tx.id, createdAt: tx.createdAt, tx }));
+    const showReturns = !(isOwner && typeFilter !== 'all');
+    const returnEntries: ListEntry[] = showReturns
+      ? containerReturnList
+          .filter((r) => statusFilter === 'all' || (statusFilter === 'cancelled' ? r.isReversed : !r.isReversed))
+          .map((r) => ({ kind: 'return', id: r.batchId, createdAt: r.createdAt, ret: r }))
+      : [];
+    return [...txEntries, ...returnEntries]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  }, [filteredTxs, containerReturnList, statusFilter, typeFilter, isOwner]);
+
   // ── Overlay helpers ──────────────────────────────────────────────────────────
   function openOverlay() {
     setStep(1);
@@ -177,7 +232,8 @@ export function TransactionsPage() {
     setCart([]); setProductSearch('');
     setTxType(defaultType); setLocationId('');
     setPaymentMethod('cash'); setPaidAmount(''); setNotes('');
-    setSkipCustomer(false); setDebtPaymentAmount(''); setContainerReturns({});
+    setSkipCustomer(false); setDebtPaymentAmount('');
+    setStep2Tab('products'); setContainerOverrides({}); setContainerSearch(''); setContainerBalances([]);
     setCustomerPricing([]);
     // Auto-fill location for locked roles
     if (isKasir) {
@@ -200,8 +256,15 @@ export function TransactionsPage() {
 
   async function advanceToStep2() {
     if (selectedCustomer) {
-      setCustomerPricing(await fetchCustomerPricing(selectedCustomer.id));
+      const [pricing, balances] = await Promise.all([
+        fetchCustomerPricing(selectedCustomer.id),
+        fetchContainerBalances(selectedCustomer.id),
+      ]);
+      setCustomerPricing(pricing);
+      setContainerBalances(balances);
     }
+    // Picking a customer after an earlier "Lewati" makes the sale non-anonymous again.
+    setSkipCustomer(false);
     setStep(2);
   }
 
@@ -209,21 +272,8 @@ export function TransactionsPage() {
     setSelectedCustomer(null);
     setSkipCustomer(true);
     setCustomerPricing([]);
+    setContainerBalances([]);
     setStep(2);
-  }
-
-  function advanceToStep3() {
-    if (cart.length === 0 || !locationId) return;
-    const t = cart.reduce((s, c) => s + c.quantity * c.unitPrice, 0);
-    setPaidAmount(String(t));
-    const initialReturns: Record<string, string> = {};
-    cart.forEach((c) => {
-      if (products.find((p) => p.id === c.productId)?.category === 'refillable') {
-        initialReturns[c.productId] = String(c.quantity);
-      }
-    });
-    setContainerReturns(initialReturns);
-    setStep(3);
   }
 
   // ── Cart helpers ─────────────────────────────────────────────────────────────
@@ -268,6 +318,60 @@ export function TransactionsPage() {
   const paid = parseFloat(paidAmount) || 0;
   const debt = Math.max(0, total - paid);
 
+  // ── Empty containers received (FR-CON-002 / FR-CON-008 / FR-CON-009) ────────
+  const refillableProducts = products.filter((p) => p.category === 'refillable');
+  // With a customer the return is tracked against them; an anonymous sale only adds empty stock (FR-TXN-012).
+  const canRecordContainers = !!selectedCustomer || skipCustomer;
+  const showContainerTab = canRecordContainers && refillableProducts.length > 0;
+
+  function returnQty(productId: string): number {
+    return containerOverrides[productId] ?? cartQty(productId);
+  }
+
+  function setReturnQty(productId: string, qty: number) {
+    setContainerOverrides((prev) => ({ ...prev, [productId]: Math.max(0, qty) }));
+  }
+
+  function containerBalance(productId: string): number {
+    return containerBalances.find((b) => b.productId === productId)?.netQuantity ?? 0;
+  }
+
+  /** The customer's net after this visit: filled containers sold are lent, empties received are returned. */
+  function containerBalanceAfter(productId: string): number {
+    return containerBalance(productId) + cartQty(productId) - returnQty(productId);
+  }
+
+  /** FR-CON-009 — empties beyond what the customer holds; they become the customer's containers with us. */
+  function overReturnQty(productId: string): number {
+    if (!selectedCustomer) return 0;
+    const after = containerBalanceAfter(productId);
+    return after < 0 ? Math.min(returnQty(productId), -after) : 0;
+  }
+
+  const containerItems = canRecordContainers
+    ? refillableProducts
+        .map((p) => ({ productId: p.id, productName: p.name, unit: p.unit, quantity: returnQty(p.id) }))
+        .filter((i) => i.quantity > 0)
+    : [];
+  const totalReturnQty = containerItems.reduce((s, i) => s + i.quantity, 0);
+  const overReturnItems = containerItems.filter((i) => overReturnQty(i.productId) > 0);
+  const hasSale = cart.length > 0;
+  // A return without a sale needs a customer and is never part of an assignment (FR-CON-008).
+  const isReturnOnly = !hasSale && totalReturnQty > 0 && !!selectedCustomer && !fulfillAssignment;
+  const canProceedToStep3 = !!locationId && (hasSale || isReturnOnly);
+
+  const step2ButtonLabel = !hasSale && !isReturnOnly
+    ? (selectedCustomer && !fulfillAssignment ? 'Pilih produk atau kontainer kosong' : 'Pilih minimal satu produk')
+    : !locationId
+      ? 'Pilih lokasi stok terlebih dahulu'
+      : hasSale ? 'Lanjut ke Konfirmasi' : 'Lanjut: Pengembalian Kontainer';
+
+  function advanceToStep3() {
+    if (!canProceedToStep3) return;
+    if (hasSale) setPaidAmount(String(total));
+    setStep(3);
+  }
+
   // ── Submit ───────────────────────────────────────────────────────────────────
   async function doCreate() {
     if (settlementBlock?.blocked) {
@@ -276,9 +380,7 @@ export function TransactionsPage() {
     }
 
     setSaving(true);
-    const containerReturnsArr = Object.entries(containerReturns)
-      .filter(([, qty]) => parseInt(qty) > 0)
-      .map(([productId, qty]) => ({ productId, quantity: parseInt(qty) }));
+    const containerReturnsArr = containerItems.map(({ productId, quantity }) => ({ productId, quantity }));
     const debtAmt = parseFloat(debtPaymentAmount);
     try {
       if (fulfillAssignment) {
@@ -334,7 +436,29 @@ export function TransactionsPage() {
     return warnings;
   }
 
+  /** FR-CON-008 — empties handed back without a sale: not a transaction, so no payment and no stock check. */
+  async function doCreateReturn() {
+    if (!selectedCustomer) return;
+    setSaving(true);
+    try {
+      await containerLoanService.createReturn({
+        customerId: selectedCustomer.id,
+        locationId,
+        items: containerItems.map(({ productId, quantity }) => ({ productId, quantity })),
+        note: notes.trim() || undefined,
+      });
+      showToast('Pengembalian kontainer berhasil dicatat.');
+      closeOverlay();
+      load();
+    } catch (err) {
+      showToast(getErrorMessage(err, 'Gagal menyimpan pengembalian kontainer.'), 'error');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleCreate() {
+    if (isReturnOnly) { await doCreateReturn(); return; }
     if (cart.length === 0) { showToast('Tambahkan minimal satu produk.', 'error'); return; }
 
     // Mandatory notes when the kurir delivers different quantities than assigned
@@ -373,6 +497,31 @@ export function TransactionsPage() {
     } finally { setSaving(false); }
   }
 
+  // ── Cancel a return without a sale (owner) — reversing any of its movements reverts the whole batch ──
+  async function handleCancelReturnConfirm() {
+    if (!cancelReturn) return;
+    setCancellingReturn(true);
+    try {
+      await stockService.reverseMovement(cancelReturn.items[0].movementId);
+      showToast('Pengembalian kontainer berhasil dibatalkan.');
+      setCancelReturn(null); load();
+    } catch (err) {
+      showToast(getErrorMessage(err, 'Terjadi kesalahan. Silakan coba lagi.'), 'error');
+    } finally { setCancellingReturn(false); }
+  }
+
+  // ── Detail (container returns come from the detail endpoint) ────────────────
+  async function openDetail(tx: Transaction) {
+    setDetailTx(tx);
+    setDetailReturns(null);
+    try {
+      const detail = await transactionService.get(tx.id);
+      setDetailReturns({ txId: tx.id, items: detail.containerReturns ?? [] });
+    } catch {
+      setDetailReturns({ txId: tx.id, items: [] });
+    }
+  }
+
   // ── Cancel ───────────────────────────────────────────────────────────────────
   async function handleCancelConfirm() {
     if (!cancelTx) return;
@@ -405,8 +554,13 @@ export function TransactionsPage() {
     setNotes('');
     setSkipCustomer(false);
     setDebtPaymentAmount('');
-    setContainerReturns({});
-    setCustomerPricing(await fetchCustomerPricing(assignment.customerId));
+    setStep2Tab('products'); setContainerOverrides({}); setContainerSearch('');
+    const [pricing, balances] = await Promise.all([
+      fetchCustomerPricing(assignment.customerId),
+      fetchContainerBalances(assignment.customerId),
+    ]);
+    setCustomerPricing(pricing);
+    setContainerBalances(balances);
     setStep(2);
     setOverlayOpen(true);
   }
@@ -517,6 +671,10 @@ export function TransactionsPage() {
 
   const filteredProducts = products.filter((p) =>
     p.name.toLowerCase().includes(productSearch.toLowerCase())
+  );
+
+  const filteredRefillables = refillableProducts.filter((p) =>
+    p.name.toLowerCase().includes(containerSearch.toLowerCase())
   );
 
   const filteredAssignKurirUsers = kurirUsers.filter((u) =>
@@ -665,12 +823,50 @@ export function TransactionsPage() {
           </div>
         )}
 
-        {/* Transaction list */}
-        {!loading && statusFilter !== 'penugasan' && filteredTxs.length === 0 && <EmptyState message="Belum ada transaksi." />}
+        {/* Transaction list (plus returns without a sale, FR-CON-008) */}
+        {!loading && statusFilter !== 'penugasan' && listEntries.length === 0 && <EmptyState message="Belum ada transaksi." />}
 
-        {!loading && statusFilter !== 'penugasan' && filteredTxs.length > 0 && (
+        {!loading && statusFilter !== 'penugasan' && listEntries.length > 0 && (
           <div className={styles.txList}>
-            {filteredTxs.map((tx) => {
+            {listEntries.map((entry) => {
+              if (entry.kind === 'return') {
+                const ret = entry.ret;
+                return (
+                  <div key={`return-${ret.batchId}`} className={[styles.txCard, ret.isReversed ? styles.returnCardReversed : ''].join(' ')}>
+                    <div className={styles.txTop}>
+                      <div className={styles.txMeta}>
+                        <Badge variant="empty">Kontainer Kosong</Badge>
+                        <Badge variant={ret.isReversed ? 'cancelled' : 'completed'}>
+                          {TRANSACTION_STATUS_LABELS[ret.isReversed ? 'cancelled' : 'completed']}
+                        </Badge>
+                      </div>
+                      <span className={styles.txDate}>{formatDate(ret.createdAt)}</span>
+                    </div>
+                    <div className={styles.txBody}>
+                      <p className={styles.txCustomer}>{ret.customerName}</p>
+                      <p className={styles.txLocation}>
+                        {ret.locationName}{isOwner ? ` · ${ret.staffName}` : ''}
+                      </p>
+                      <p className={styles.returnItemsText}>
+                        {ret.items.map((i) => `${i.quantity}× ${i.productName}`).join(', ')}
+                      </p>
+                      {ret.note && <p className={styles.returnNote}>{ret.note}</p>}
+                    </div>
+                    {isOwner && !ret.isReversed && (
+                      <div className={styles.txActions}>
+                        <button
+                          className={[styles.txActionBtn, styles.cancelBtn].join(' ')}
+                          onClick={() => setCancelReturn(ret)}
+                        >
+                          Batalkan
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              const tx = entry.tx;
               const debtAmt = tx.totalAmount - tx.paidAmount;
               return (
                 <div key={tx.id} className={styles.txCard}>
@@ -707,7 +903,7 @@ export function TransactionsPage() {
                   </div>
 
                   <div className={styles.txActions}>
-                    <button className={styles.txActionBtn} onClick={() => setDetailTx(tx)}>Detail</button>
+                    <button className={styles.txActionBtn} onClick={() => openDetail(tx)}>Detail</button>
                     {tx.paidAmount < tx.totalAmount && tx.status !== 'cancelled' && (
                       <button
                         className={[styles.txActionBtn, styles.payBtn].join(' ')}
@@ -772,7 +968,9 @@ export function TransactionsPage() {
                     : selectedCustomer ? `Produk — ${selectedCustomer.name}` : 'Pilih Produk')
                 : (fulfillAssignment
                     ? `Konfirmasi — ${fulfillAssignment.customerName}`
-                    : selectedCustomer ? `Konfirmasi — ${selectedCustomer.name}` : 'Konfirmasi (Tanpa Pelanggan)')}
+                    : isReturnOnly && selectedCustomer
+                      ? `Pengembalian — ${selectedCustomer.name}`
+                      : selectedCustomer ? `Konfirmasi — ${selectedCustomer.name}` : 'Konfirmasi (Tanpa Pelanggan)')}
             </span>
             <div className={styles.steps}>
               {([1, 2, 3] as const).map((s, i) => (
@@ -894,82 +1092,245 @@ export function TransactionsPage() {
                   return prod?.category === 'refillable';
                 }) && (
                   <div className={styles.warningBanner}>
-                    Produk refillable dipilih tanpa pelanggan — pinjaman kontainer tidak akan dicatat.
+                    Tanpa pelanggan — pinjaman kontainer tidak dicatat; kontainer kosong yang diterima tetap masuk stok kosong.
                   </div>
                 )}
-                <div className={styles.searchWrap}>
-                  <Input
-                    label=""
-                    placeholder="Cari produk..."
-                    value={productSearch}
-                    onChange={(e) => setProductSearch(e.target.value)}
-                  />
-                </div>
-                {filteredProducts.length === 0 && <EmptyState message="Tidak ada produk aktif." />}
-                <ul className={styles.productList}>
-                  {filteredProducts.map((prod) => {
-                    const qty = cartQty(prod.id);
-                    const price = effectivePrice(prod.id, customerPricing);
-                    return (
-                      <li key={prod.id} className={styles.productRow}>
-                        <div className={styles.productInfo}>
-                          <span className={styles.productName}>{prod.name}</span>
-                          <span className={styles.productPrice}>
-                            {formatCurrency(price)}
-                            {price !== prod.basePrice && (
-                              <span className={styles.basePriceStrike}> ({formatCurrency(prod.basePrice)})</span>
-                            )}
-                            {' '}/ {prod.unit}
-                          </span>
-                        </div>
-                        <div className={styles.qtyControl}>
-                          <button
-                            className={styles.qtyBtn}
-                            onClick={() => decrementQty(prod.id)}
-                            disabled={qty === 0}
-                            aria-label="Kurangi"
-                          >−</button>
-                          <input
-                            type="number"
-                            className={styles.qtyInput}
-                            value={qty === 0 ? '' : qty}
-                            min={0}
-                            onChange={(e) => setQtyDirect(prod, parseInt(e.target.value) || 0)}
-                            aria-label={`Jumlah ${prod.name}`}
-                          />
-                          <button
-                            className={styles.qtyBtn}
-                            onClick={() => incrementQty(prod)}
-                            aria-label="Tambah"
-                          >+</button>
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
+
+                {/* Produk / Kontainer Kosong toggle (FR-TXN-001) */}
+                {showContainerTab && (
+                  <div className={styles.step2Tabs} role="tablist" aria-label="Produk atau kontainer kosong">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={step2Tab === 'products'}
+                      className={[styles.step2Tab, step2Tab === 'products' ? styles.step2TabActive : ''].join(' ')}
+                      onClick={() => setStep2Tab('products')}
+                    >
+                      Produk{hasSale ? ` (${cart.reduce((s, c) => s + c.quantity, 0)})` : ''}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={step2Tab === 'containers'}
+                      className={[styles.step2Tab, step2Tab === 'containers' ? styles.step2TabActive : ''].join(' ')}
+                      onClick={() => setStep2Tab('containers')}
+                    >
+                      Kontainer Kosong{totalReturnQty > 0 ? ` (${totalReturnQty})` : ''}
+                    </button>
+                  </div>
+                )}
+
+                {(!showContainerTab || step2Tab === 'products') && (
+                  <>
+                    <div className={styles.searchWrap}>
+                      <Input
+                        label=""
+                        placeholder="Cari produk..."
+                        value={productSearch}
+                        onChange={(e) => setProductSearch(e.target.value)}
+                      />
+                    </div>
+                    {filteredProducts.length === 0 && <EmptyState message="Tidak ada produk aktif." />}
+                    <ul className={styles.productList}>
+                      {filteredProducts.map((prod) => {
+                        const qty = cartQty(prod.id);
+                        const price = effectivePrice(prod.id, customerPricing);
+                        return (
+                          <li key={prod.id} className={styles.productRow}>
+                            <div className={styles.productInfo}>
+                              <span className={styles.productName}>{prod.name}</span>
+                              <span className={styles.productPrice}>
+                                {formatCurrency(price)}
+                                {price !== prod.basePrice && (
+                                  <span className={styles.basePriceStrike}> ({formatCurrency(prod.basePrice)})</span>
+                                )}
+                                {' '}/ {prod.unit}
+                              </span>
+                            </div>
+                            <div className={styles.qtyControl}>
+                              <button
+                                className={styles.qtyBtn}
+                                onClick={() => decrementQty(prod.id)}
+                                disabled={qty === 0}
+                                aria-label="Kurangi"
+                              >−</button>
+                              <input
+                                type="number"
+                                className={styles.qtyInput}
+                                value={qty === 0 ? '' : qty}
+                                min={0}
+                                onChange={(e) => setQtyDirect(prod, parseInt(e.target.value) || 0)}
+                                aria-label={`Jumlah ${prod.name}`}
+                              />
+                              <button
+                                className={styles.qtyBtn}
+                                onClick={() => incrementQty(prod)}
+                                aria-label="Tambah"
+                              >+</button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </>
+                )}
+
+                {/* Empty containers received — any refillable product, independent of the cart (FR-CON-002/009) */}
+                {showContainerTab && step2Tab === 'containers' && (
+                  <>
+                    {!selectedCustomer && (
+                      <div className={styles.infoBanner}>
+                        Tanpa pelanggan, kontainer kosong hanya menambah stok kosong dan hanya dapat dicatat bersama penjualan.
+                      </div>
+                    )}
+                    <p className={styles.containerHint}>
+                      Bisa lebih dari jumlah yang dijual jika pelanggan memberikan kontainer ekstra.
+                    </p>
+                    <div className={styles.searchWrap}>
+                      <Input
+                        label=""
+                        placeholder="Cari produk..."
+                        value={containerSearch}
+                        onChange={(e) => setContainerSearch(e.target.value)}
+                      />
+                    </div>
+                    {filteredRefillables.length === 0 && <EmptyState message="Tidak ada produk refillable aktif." />}
+                    <ul className={styles.productList}>
+                      {filteredRefillables.map((prod) => {
+                        const qty = returnQty(prod.id);
+                        const sold = cartQty(prod.id);
+                        const net = containerBalance(prod.id);
+                        const excess = overReturnQty(prod.id);
+                        return (
+                          <li key={prod.id} className={styles.productRow}>
+                            <div className={styles.productInfo}>
+                              <span className={styles.productName}>{prod.name}</span>
+                              {selectedCustomer && (
+                                <span className={[
+                                  styles.containerBalance,
+                                  net > 0 ? styles.containerBalancePositive : net < 0 ? styles.containerBalanceNegative : '',
+                                ].join(' ')}>
+                                  {describeContainerBalance(net, prod.unit)}
+                                </span>
+                              )}
+                              {sold > 0 && (
+                                <span className={styles.productPrice}>Terjual di transaksi ini: {sold} {prod.unit}</span>
+                              )}
+                              {excess > 0 && (
+                                <span className={styles.overReturnNote}>
+                                  Melebihi pinjaman — {excess} {prod.unit} akan tercatat sebagai kontainer milik pelanggan.
+                                </span>
+                              )}
+                            </div>
+                            <div className={styles.qtyControl}>
+                              <button
+                                className={styles.qtyBtn}
+                                onClick={() => setReturnQty(prod.id, qty - 1)}
+                                disabled={qty === 0}
+                                aria-label={`Kurangi kontainer kosong ${prod.name}`}
+                              >−</button>
+                              <input
+                                type="number"
+                                className={styles.qtyInput}
+                                value={qty === 0 ? '' : qty}
+                                min={0}
+                                onChange={(e) => setReturnQty(prod.id, parseInt(e.target.value) || 0)}
+                                aria-label={`Jumlah kontainer kosong ${prod.name}`}
+                              />
+                              <button
+                                className={styles.qtyBtn}
+                                onClick={() => setReturnQty(prod.id, qty + 1)}
+                                aria-label={`Tambah kontainer kosong ${prod.name}`}
+                              >+</button>
+                            </div>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </>
+                )}
               </div>
               <div className={styles.overlayFooter}>
                 <div className={styles.footerTotal}>
-                  <span>Total</span>
-                  <strong>{formatCurrency(total)}</strong>
+                  {hasSale || totalReturnQty === 0 ? (
+                    <><span>Total</span><strong>{formatCurrency(total)}</strong></>
+                  ) : (
+                    <><span>Kontainer Kosong</span><strong>{totalReturnQty} unit</strong></>
+                  )}
                 </div>
                 <Button
                   onClick={advanceToStep3}
-                  disabled={cart.length === 0 || !locationId}
+                  disabled={!canProceedToStep3}
                   style={{ width: '100%' }}
                 >
-                  {cart.length === 0
-                    ? 'Pilih minimal satu produk'
-                    : !locationId
-                      ? 'Pilih lokasi stok terlebih dahulu'
-                      : 'Lanjut ke Konfirmasi'}
+                  {step2ButtonLabel}
                 </Button>
               </div>
             </>
           )}
 
-          {/* Step 3: Confirmation */}
-          {step === 3 && (
+          {/* Step 3: Confirmation — return without a sale (FR-CON-008): no payment */}
+          {step === 3 && isReturnOnly && selectedCustomer && (
+            <>
+              <div className={styles.overlayBody}>
+                <div className={styles.summaryCard}>
+                  <div className={styles.summaryRow}>
+                    <span>Pelanggan</span>
+                    <strong>{selectedCustomer.name}</strong>
+                  </div>
+                  <div className={styles.summaryRow}>
+                    <span>Lokasi</span>
+                    <span>{locations.find((l) => l.id === locationId)?.name ?? '—'}</span>
+                  </div>
+                  {containerItems.map((item) => (
+                    <div key={item.productId} className={styles.summaryRow}>
+                      <span className={styles.summaryContainerName}>
+                        {item.productName}
+                        <small className={styles.summaryContainerAfter}>
+                          Setelah ini: {describeContainerBalance(containerBalanceAfter(item.productId), item.unit)}
+                        </small>
+                      </span>
+                      <span>{item.quantity} {item.unit}</span>
+                    </div>
+                  ))}
+                  <div className={[styles.summaryRow, styles.summaryTotal].join(' ')}>
+                    <span>Total Kontainer Kosong</span>
+                    <strong>{totalReturnQty} unit</strong>
+                  </div>
+                </div>
+
+                {overReturnItems.length > 0 && (
+                  <div className={styles.warningBanner}>
+                    {overReturnItems.map((i) => (
+                      <p key={i.productId}>
+                        {i.productName}: melebihi pinjaman — {overReturnQty(i.productId)} {i.unit} akan tercatat sebagai kontainer milik pelanggan.
+                      </p>
+                    ))}
+                  </div>
+                )}
+
+                <div className={styles.notesWrap}>
+                  <label className={styles.notesLabel}>Catatan (opsional)</label>
+                  <textarea
+                    className={styles.notesArea}
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    rows={3}
+                    maxLength={255}
+                    placeholder="Tambahkan catatan..."
+                  />
+                </div>
+              </div>
+              <div className={styles.overlayFooter}>
+                <Button onClick={handleCreate} loading={saving} style={{ width: '100%' }}>
+                  Simpan Pengembalian
+                </Button>
+              </div>
+            </>
+          )}
+
+          {/* Step 3: Confirmation — sale */}
+          {step === 3 && !isReturnOnly && (
             <>
               <div className={styles.overlayBody}>
                   <div className={styles.summaryCard}>
@@ -992,6 +1353,37 @@ export function TransactionsPage() {
                     <strong>{formatCurrency(total)}</strong>
                   </div>
                 </div>
+
+                {/* Empty containers received — entered in Langkah 2 (FR-CON-002) */}
+                {containerItems.length > 0 && (
+                  <div className={styles.containerSummary}>
+                    <div className={styles.containerSummaryHeader}>
+                      <p className={styles.containerReturnTitle}>Kontainer Kosong Diterima</p>
+                      <button
+                        type="button"
+                        className={styles.containerEditBtn}
+                        onClick={() => { setStep2Tab('containers'); setStep(2); }}
+                      >
+                        Ubah
+                      </button>
+                    </div>
+                    {containerItems.map((item) => (
+                      <div key={item.productId} className={styles.containerSummaryRow}>
+                        <span>{item.productName}</span>
+                        <strong>{item.quantity} {item.unit}</strong>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {overReturnItems.length > 0 && (
+                  <div className={styles.warningBanner}>
+                    {overReturnItems.map((i) => (
+                      <p key={i.productId}>
+                        {i.productName}: melebihi pinjaman — {overReturnQty(i.productId)} {i.unit} akan tercatat sebagai kontainer milik pelanggan.
+                      </p>
+                    ))}
+                  </div>
+                )}
 
                 <div className={styles.payMethodSection}>
                   <p className={styles.payMethodLabel}>Metode Pembayaran</p>
@@ -1043,26 +1435,6 @@ export function TransactionsPage() {
                     value={debtPaymentAmount}
                     onChange={(e) => setDebtPaymentAmount(e.target.value)}
                   />
-                )}
-
-                {/* Container return section */}
-                {selectedCustomer && cart.some((c) => products.find((p) => p.id === c.productId)?.category === 'refillable') && (
-                  <div className={styles.containerReturnSection}>
-                    <p className={styles.containerReturnTitle}>Kontainer Kosong Diterima dari Pelanggan (opsional)</p>
-                    {cart
-                      .filter((c) => products.find((p) => p.id === c.productId)?.category === 'refillable')
-                      .map((c) => (
-                        <Input
-                          key={c.productId}
-                          label={`${c.productName} (terjual: ${c.quantity})`}
-                          hint="Bisa lebih dari jumlah yang dijual jika pelanggan memberikan kontainer ekstra"
-                          type="number"
-                          min="0"
-                          value={containerReturns[c.productId] ?? ''}
-                          onChange={(e) => setContainerReturns((prev) => ({ ...prev, [c.productId]: e.target.value }))}
-                        />
-                      ))}
-                  </div>
                 )}
 
                 <div className={styles.notesWrap}>
@@ -1121,6 +1493,18 @@ export function TransactionsPage() {
               </div>
             )}
           </div>
+          {/* FR-TXN-008 — empty containers received, from the detail endpoint */}
+          {detailReturns?.txId === detailTx.id && detailReturns.items.length > 0 && (
+            <div className={styles.detailItems}>
+              <h4 className={styles.detailSubtitle}>Kontainer Kosong Diterima</h4>
+              {detailReturns.items.map((item) => (
+                <div key={item.productId} className={styles.detailItem}>
+                  <span>{item.productName}</span>
+                  <strong>{item.quantity}</strong>
+                </div>
+              ))}
+            </div>
+          )}
         </Modal>
       )}
 
@@ -1164,6 +1548,17 @@ export function TransactionsPage() {
         message="Batalkan transaksi ini? Stok akan dikembalikan secara otomatis."
         confirmText="Ya, Batalkan"
         loading={cancelling}
+      />
+
+      {/* Cancel a return without a sale (owner) — FR-CON-008 */}
+      <ConfirmDialog
+        isOpen={!!cancelReturn}
+        onClose={() => setCancelReturn(null)}
+        onConfirm={handleCancelReturnConfirm}
+        title="Batalkan Pengembalian Kontainer"
+        message="Batalkan pengembalian kontainer ini? Stok kosong di lokasi dan saldo kontainer pelanggan akan dikembalikan."
+        confirmText="Ya, Batalkan"
+        loading={cancellingReturn}
       />
 
       {/* Cancel Assignment Confirm */}

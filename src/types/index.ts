@@ -134,6 +134,8 @@ export interface StockMovement {
   isReversed?: boolean;
   isReversal?: boolean;
   containerLoanId?: string | null;
+  /** Set when a transaction wrote the movement; such movements are cancelled with the transaction (FR-CON-011). */
+  transactionId?: string | null;
 }
 
 export interface BulkContainerLoanItem {
@@ -179,6 +181,14 @@ export interface Transaction {
   status: TransactionStatus;
   createdAt: string;
   completedAt?: string;
+  /** Detail endpoint only (`GET /api/transactions/{id}`) — empty containers received (FR-TXN-008). */
+  containerReturns?: ContainerReturnDetail[];
+}
+
+export interface ContainerReturnDetail {
+  productId: string;
+  productName: string;
+  quantity: number;
 }
 
 // ─── Delivery Assignment ─────────────────────────────────────────────────────
@@ -233,6 +243,91 @@ export interface ContainerLoan {
   notes?: string;
   createdByName: string;
   createdAt: string;
+  /** Mock-only: the API filters reversed loans out instead of returning them. */
+  isReversed?: boolean;
+}
+
+// ─── Container returns without a sale (FR-CON-008) ───────────────────────────
+export interface ContainerReturnItem {
+  /** Pass to `stockService.reverseMovement()` to cancel the whole return (owner only). */
+  movementId: string;
+  containerLoanId: string;
+  productId: string;
+  productName: string;
+  productUnit: string;
+  quantity: number;
+}
+
+export interface ContainerReturn {
+  batchId: string;
+  customerId: string;
+  customerName: string;
+  locationId: string;
+  locationName: string;
+  staffId: string;
+  staffName: string;
+  note?: string | null;
+  isReversed: boolean;
+  createdAt: string;
+  items: ContainerReturnItem[];
+}
+
+export interface CreateContainerReturnRequest {
+  customerId: string;
+  locationId: string;
+  items: { productId: string; quantity: number }[];
+  note?: string;
+}
+
+// ─── Customer container balance & history (FR-CON-009 / FR-CON-010) ──────────
+export interface CustomerContainerBalanceItem {
+  productId: string;
+  productName: string;
+  unit: string;
+  /** Positive = the customer holds our containers; negative = we hold theirs. */
+  netQuantity: number;
+}
+
+export interface CustomerContainerBalance {
+  customerId: string;
+  customerName: string;
+  items: CustomerContainerBalanceItem[];
+}
+
+export type ContainerHistorySource = 'transaction' | 'return' | 'manual';
+
+export interface ContainerHistoryProduct {
+  productId: string;
+  productName: string;
+  productUnit: string;
+  openingBalance: number;
+  closingBalance: number;
+}
+
+export interface ContainerHistoryEvent {
+  id: string;
+  createdAt: string;
+  productId: string;
+  productName: string;
+  productUnit: string;
+  /** Signed: +N lent to the customer, −N returned. */
+  quantity: number;
+  source: ContainerHistorySource;
+  transactionId?: string | null;
+  locationName?: string | null;
+  staffName: string;
+  note?: string | null;
+  balanceAfter: number;
+}
+
+export interface CustomerContainerHistoryResponse {
+  customerId: string;
+  customerName: string;
+  period: StockPeriod;
+  startDate: string;
+  endDate: string;
+  products: ContainerHistoryProduct[];
+  events: ContainerHistoryEvent[];
 }
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────

@@ -774,6 +774,17 @@
   border: 1px solid var(--color-light-violet-stroke);
 }
 
+// FR-TXN-008 — "Kontainer Kosong Diterima" block below the totals (two columns: product, qty)
+.detailContainers {
+  margin-top: 16px;
+  margin-bottom: 0;
+
+  .detailItemHeader,
+  .detailItemRow {
+    grid-template-columns: 1fr auto;
+  }
+}
+
 .detailTotalRow {
   display: flex;
   align-items: center;
